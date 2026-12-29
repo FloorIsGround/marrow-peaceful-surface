@@ -1,0 +1,352 @@
+namespace peaceful_surface
+
+// Resource identifiers are ASCII. Compile once at configuration time, then
+// classify registry entries with a bounded Thompson NFA. No backtracking.
+priv const STATE_LIMIT: u64 = 1024u64
+priv const PATTERN_LIMIT: u64 = 512u64
+
+pub struct RuleError {
+    pub message: str
+}
+
+@derive(Copy)
+priv struct Chars {
+    low: u64 = 0u64
+    high: u64 = 0u64
+}
+
+priv fn add_char(mut set: Chars, c: u8) {
+    if c < 64u8 {
+        set.low |= 1u64 << c.to_u64()
+    } else {
+        set.high |= 1u64 << (c.to_u64() - 64u64)
+    }
+}
+
+priv fn contains_char(set: Chars, c: u8) -> bool {
+    if c < 64u8 {
+        (set.low & (1u64 << c.to_u64())) != 0u64
+    } else {
+        c < 128u8 && (set.high & (1u64 << (c.to_u64() - 64u64))) != 0u64
+    }
+}
+
+priv fn word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn invert_chars(cs: Chars) -> Chars {
+    Chars { low: cs.low ^ std.u64.MAX, high: cs.high ^ std.u64.MAX }
+}
+
+priv fn literal(c: u8) -> Chars {
+    let out = Chars {}
+    add_char(mut out, c)
+    out
+}
+
+priv fn escaped(c: u8) -> Chars fails { RuleError } {
+    if c == 'w' || c == 'W' || c == 'd' || c == 'D' || c == 's' || c == 'S' {
+        let out = Chars {}
+        for i in 0u64..128u64 {
+            let b = i.to_u8()
+            let ok = if c == 'w' || c == 'W' { word(b) }
+                else if c == 'd' || c == 'D' { b >= '0' && b <= '9' }
+                else { b == ' ' || (b >= 9u8 && b <= 13u8) }
+            if ok { add_char(mut out, b) }
+        }
+        return if c >= 'A' && c <= 'Z' { invert_chars(out) } else { out }
+    }
+    if word(c) && c != '_' {
+        fail RuleError { message: "unsupported escape or backreference" }
+    }
+    literal(c)
+}
+
+@derive(Copy, Eq)
+priv enum Op { Byte, Jump, Fork, Begin, End, Boundary, Interior, Accept }
+
+@derive(Copy)
+priv struct Node {
+    op: Op
+    next: u64 = 0u64
+    other: u64 = 0u64
+    chars: Chars = Chars {}
+}
+
+pub struct IdPattern {
+    priv nodes: Vec<Node>
+    priv entry: u64
+}
+
+priv struct Parser {
+    at: u64 = 0u64
+    nodes: Vec<Node>
+}
+
+@derive(Copy)
+priv struct Piece {
+    head: u64
+    tail: u64
+}
+
+priv fn emit(mut p: Parser, node: Node) -> u64 fails { RuleError } {
+    let n = p.nodes.len()
+    if n >= STATE_LIMIT { fail RuleError { message: "pattern too complex" } }
+    p.nodes.push(node)
+    n
+}
+
+priv fn peek(s: str, p: Parser) -> u8 {
+    if p.at < s.len() { s.byte(p.at) } else { 0u8 }
+}
+
+priv fn take_byte(s: str, mut p: Parser) -> u8 fails { RuleError } {
+    let c = peek(s, p)
+    if c == 0u8 { fail RuleError { message: "unterminated pattern" } }
+    p.at += 1u64
+    c
+}
+
+priv fn read_class(s: str, mut p: Parser) -> Chars fails { RuleError } {
+    let negative = peek(s, p) == '^'
+    if negative { p.at += 1u64 }
+    let out = Chars {}
+    let start = p.at
+    while peek(s, p) != ']' {
+        let c = take_byte(s, mut p)?
+        if c == '[' || (c == '&' && peek(s, p) == '&') {
+            fail RuleError { message: "unsupported nested character class" }
+        }
+        if c == '\\' {
+            let set = escaped(take_byte(s, mut p)?)?
+            out.low |= set.low
+            out.high |= set.high
+        } else if peek(s, p) == '-' && p.at + 1u64 < s.len() && s.byte(p.at + 1u64) != ']' {
+            p.at += 1u64
+            let last = take_byte(s, mut p)?
+            if last < c || last == '\\' { fail RuleError { message: "bad class range" } }
+            for i in c.to_u64()..=last.to_u64() { add_char(mut out, i.to_u8()) }
+        } else {
+            add_char(mut out, c)
+        }
+    }
+    if start == p.at { fail RuleError { message: "empty character class" } }
+    p.at += 1u64
+    if negative { invert_chars(out) } else { out }
+}
+
+priv fn atom(s: str, mut p: Parser, depth: u64) -> Piece fails { RuleError } {
+    let c = take_byte(s, mut p)?
+    if c == '(' {
+        if depth >= 16u64 { fail RuleError { message: "pattern nesting exceeds 16" } }
+        if peek(s, p) == '?' {
+            p.at += 1u64
+            if take_byte(s, mut p)? != ':' {
+                fail RuleError { message: "only plain and non-capturing groups are supported" }
+            }
+        }
+        let group = expression(s, mut p, depth + 1u64)?
+        if take_byte(s, mut p)? != ')' { fail RuleError { message: "unclosed group" } }
+        return group
+    }
+    let op = Op.Byte
+    let chars = Chars {}
+    if c == '[' { chars = read_class(s, mut p)? }
+    else if c == '.' { chars = invert_chars(chars) }
+    else if c == '^' { op = .Begin }
+    else if c == '$' { op = .End }
+    else if c == '\\' {
+        let esc = take_byte(s, mut p)?
+        if esc == 'b' { op = .Boundary }
+        else if esc == 'B' { op = .Interior }
+        else if esc == 'A' { op = .Begin }
+        else if esc == 'z' || esc == 'Z' { op = .End }
+        else { chars = escaped(esc)? }
+    } else if c == '*' || c == '+' || c == '?' || c == '{' || c == '}' {
+        fail RuleError { message: "invalid or unsupported repetition" }
+    } else { chars = literal(c) }
+    let tail = emit(mut p, Node { op: .Jump })?
+    let head = emit(mut p, Node { op, chars, next: tail })?
+    Piece { head, tail }
+}
+
+priv fn quantify(mut p: Parser, part: Piece, kind: u8) -> Piece fails { RuleError } {
+    let tail = emit(mut p, Node { op: .Jump })?
+    let fork = emit(mut p, Node { op: .Fork, next: part.head, other: tail })?
+    p.nodes[part.tail].next = if kind == '?' { tail } else { fork }
+    Piece { head: if kind == '+' { part.head } else { fork }, tail }
+}
+
+// Counted repetitions are expanded only within the program-size budget.
+// Every fragment has a single tail and all other edges stay in its span.
+priv fn duplicate(mut p: Parser, part: Piece, first: u64, end: u64) -> Piece fails { RuleError } {
+    let offset = p.nodes.len() - first
+    for i in first..end {
+        let node = p.nodes[i]
+        if i != part.tail { node.next += offset }
+        if node.op == .Fork { node.other += offset }
+        let _ = emit(mut p, node)?
+    }
+    Piece { head: part.head + offset, tail: part.tail + offset }
+}
+
+priv fn read_count(s: str, mut p: Parser) -> u64 fails { RuleError } {
+    let start = p.at
+    let n = 0u64
+    while peek(s, p) >= '0' && peek(s, p) <= '9' {
+        n = n * 10u64 + (take_byte(s, mut p)? - '0').to_u64()
+        if n > 256u64 { fail RuleError { message: "repetition exceeds 256" } }
+    }
+    if start == p.at { fail RuleError { message: "expected repetition count" } }
+    n
+}
+
+priv fn counted(s: str, mut p: Parser, part: Piece, start: u64) -> Piece fails { RuleError } {
+    p.at += 1u64
+    let low = read_count(s, mut p)?
+    let high = low
+    let open = false
+    if peek(s, p) == ',' {
+        p.at += 1u64
+        open = peek(s, p) == '}'
+        high = if open { std.num.max(low, 1u64) } else { read_count(s, mut p)? }
+    }
+    if take_byte(s, mut p)? != '}' || high < low {
+        fail RuleError { message: "bad repetition range" }
+    }
+    let end = p.nodes.len()
+    let head = emit(mut p, Node { op: .Jump })?
+    let tail = head
+    for i in 0u64..high {
+        let last = i + 1u64 == high
+        let term = if last { part } else { duplicate(mut p, part, start, end)? }
+        if open && last {
+            term = quantify(mut p, term, if low == 0u64 { '*' } else { '+' })?
+        } else if i >= low {
+            term = quantify(mut p, term, '?')?
+        }
+        p.nodes[tail].next = term.head
+        tail = term.tail
+    }
+    Piece { head, tail }
+}
+
+priv fn sequence(s: str, mut p: Parser, depth: u64) -> Piece fails { RuleError } {
+    let head = emit(mut p, Node { op: .Jump })?
+    let tail = head
+    while p.at < s.len() && peek(s, p) != '|' && peek(s, p) != ')' {
+        let start = p.nodes.len()
+        let part = atom(s, mut p, depth)?
+        let c = peek(s, p)
+        if c == '?' || c == '*' || c == '+' || c == '{' {
+            if c == '{' {
+                part = counted(s, mut p, part, start)?
+            } else {
+                p.at += 1u64
+                part = quantify(mut p, part, c)?
+            }
+            // A lazy quantifier changes capture preference, never membership.
+            if peek(s, p) == '?' { p.at += 1u64 }
+        }
+        p.nodes[tail].next = part.head
+        tail = part.tail
+    }
+    Piece { head, tail }
+}
+
+priv fn expression(s: str, mut p: Parser, depth: u64) -> Piece fails { RuleError } {
+    let piece = sequence(s, mut p, depth)?
+    while peek(s, p) == '|' {
+        p.at += 1u64
+        let right = sequence(s, mut p, depth)?
+        let tail = emit(mut p, Node { op: .Jump })?
+        let head = emit(mut p, Node { op: .Fork, next: piece.head, other: right.head })?
+        p.nodes[piece.tail].next = tail
+        p.nodes[right.tail].next = tail
+        piece = Piece { head, tail }
+    }
+    piece
+}
+
+pub fn compile_id(s: str) -> IdPattern fails { RuleError } {
+    if s.len() > PATTERN_LIMIT { fail RuleError { message: "pattern exceeds 512 bytes" } }
+    for i in 0u64..s.len() {
+        if s.byte(i) < 32u8 || s.byte(i) > 126u8 {
+            fail RuleError { message: "expected printable ASCII in resource pattern" }
+        }
+    }
+    let p = Parser { nodes: Vec.new<Node>() }
+    let piece = expression(s, mut p, 0u64)?
+    if p.at != s.len() { fail RuleError { message: "unmatched closing parenthesis" } }
+    p.nodes[piece.tail].op = .Accept
+    IdPattern { entry: piece.head, nodes: move p.nodes }
+}
+
+// Deduplication by byte offset bounds the active queue by the compiled
+// program size, even for repetitions of expressions that match empty input.
+priv struct Active {
+    ids: [u16; 1024] = [0u16; 1024]
+    seen: [u16; 1024] = [0u16; 1024]
+    count: u64 = 0u64
+}
+
+priv fn enqueue(mut queue: Active, id: u64, stamp: u16) {
+    if queue.seen[id] != stamp {
+        queue.seen[id] = stamp
+        queue.ids[queue.count] = id.to_u16()
+        queue.count += 1u64
+    }
+}
+
+priv fn advance(pattern: IdPattern, name: str, offset: u64, mut current: Active, mut next: Active) -> bool {
+    let stamp = (offset + 1u64).to_u16()
+    let before = offset > 0u64 && word(name.byte(offset - 1u64))
+    let after = offset < name.len() && word(name.byte(offset))
+    next.count = 0u64
+    let i = 0u64
+    while i < current.count {
+        let node = pattern.nodes[current.ids[i].to_u64()]
+        i += 1u64
+        match node.op {
+            .Accept => { return true },
+            .Byte => {
+                if offset < name.len() && contains_char(node.chars, name.byte(offset)) {
+                    enqueue(mut next, node.next, stamp + 1u16)
+                }
+            },
+            .Fork => {
+                enqueue(mut current, node.next, stamp)
+                enqueue(mut current, node.other, stamp)
+            },
+            _ => {
+                if node.op == .Jump || (node.op == .Begin && offset == 0u64) ||
+                    (node.op == .End && offset == name.len()) ||
+                    (node.op == .Boundary && before != after) ||
+                    (node.op == .Interior && before == after) {
+                    enqueue(mut current, node.next, stamp)
+                }
+            },
+        }
+    }
+    false
+}
+
+/// Match at offset zero, as in v1a. An explicit end anchor can require a full match.
+pub fn matches_id(pattern: IdPattern, name: str) -> bool {
+    if name.len() > 1024u64 { return false }
+    let a = Active {}
+    let b = Active {}
+    enqueue(mut a, pattern.entry, 1u16)
+    for i in 0u64..=name.len() {
+        if (i & 1u64) == 0u64 {
+            if a.count == 0u64 { return false }
+            if advance(pattern, name, i, mut a, mut b) { return true }
+        } else {
+            if b.count == 0u64 { return false }
+            if advance(pattern, name, i, mut b, mut a) { return true }
+        }
+    }
+    false
+}

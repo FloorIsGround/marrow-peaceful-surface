@@ -1,0 +1,217 @@
+namespace peaceful_surface
+
+priv fn attempt() -> marrow.EntitySpawnEvent {
+    marrow.EntitySpawnEvent {
+        kind: marrow.SPAWN_KIND_CHECK
+        reason: marrow.SPAWN_REASON_NATURAL
+        category: marrow.MOB_CAT_MONSTER
+        flags: 0u8
+        dim: 0i32
+        player_id: 0u32
+        pad: 0u32
+        entity_type_hash: marrow.channel_hash("minecraft:zombie")
+        x: -0.5f64
+        y: 64.0f64
+        z: -16.5f64
+    }
+}
+
+priv fn fire(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, ev: marrow.EntitySpawnEvent) -> bool {
+    marrow.sim_set_event_cancelled(s, false)
+    marrow.sim_set_entity_spawn_event(s, .Some(ev))
+    provide { marrow.SimHost(s) } { on_entity_spawn() }
+    marrow.sim_event_cancelled(s)
+}
+
+priv fn set_light(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, block: u8, sky: u8) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.dims[0u64].lights.insert(marrow.pack_block_pos(-1i32, 64i32, -17i32), (sky << 4u8) | block)
+    })
+}
+
+priv fn set_clock(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, tick: i64) {
+    let w = marrow.world_info_empty()
+    w.day_time = tick
+    w.difficulty = 2u8
+    marrow.sim_set_world_info(s, 0i32, w)
+}
+
+test "host cancels only applicable natural checks, respects previous cancellations" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    set_clock(s, 18000i64)
+    marrow.sim_set_chunk_loaded(s, 0i32, -1i32, -2i32, true)
+    set_light(s, 0u8, 15u8)
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_world_load()
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(s)
+    }
+    let ev = attempt()
+    for reason in 0u8..=marrow.SPAWN_REASON_MAX {
+        ev.reason = reason
+        assert fire(s, ev) == (reason == marrow.SPAWN_REASON_NATURAL)
+    }
+    ev.reason = marrow.SPAWN_REASON_NATURAL
+    for kind in 0u8..=marrow.SPAWN_KIND_MAX {
+        ev.kind = kind
+        assert fire(s, ev) == (kind == marrow.SPAWN_KIND_CHECK || kind == marrow.SPAWN_KIND_PHANTOM)
+    }
+    ev = attempt()
+    ev.flags = marrow.SPAWN_FLAG_CHUNK_GEN
+    assert !fire(s, ev)
+    ev.flags = marrow.SPAWN_FLAG_CANCELLED
+    assert !fire(s, ev)
+    marrow.sim_set_event_cancelled(s, true)
+    provide { marrow.SimHost(s) } { on_entity_spawn() }
+    assert marrow.sim_event_cancelled(s)
+    ev = attempt()
+    ev.entity_type_hash = marrow.channel_hash("minecraft:slime")
+    assert !fire(s, ev)
+    ev.category = marrow.MOB_CAT_CREATURE
+    ev.entity_type_hash = marrow.channel_hash("minecraft:cow")
+    assert !fire(s, ev)
+    ev = attempt()
+    ev.dim = -1i32
+    assert !fire(s, ev)
+    ev.dim = 1i32
+    assert !fire(s, ev)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+    assert !fire(s, attempt())
+}
+
+test "host floors negative coordinates and differentiates darkness, time, and unloaded chunks" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let ev = attempt()
+    provide { marrow.SimHost(s) } { on_init() }
+    set_clock(s, 18000i64)
+    marrow.sim_set_chunk_loaded(s, 0i32, -1i32, -2i32, true)
+    set_light(s, 0u8, 0u8)
+    assert !fire(s, ev)
+    set_light(s, 1u8, 0u8)
+    assert fire(s, ev)
+    set_light(s, 0u8, 11u8)
+    assert !fire(s, ev)
+    set_light(s, 0u8, 12u8)
+    assert fire(s, ev)
+    set_light(s, 0u8, 4u8)
+    assert !fire(s, ev)
+    set_clock(s, 6000i64)
+    assert fire(s, ev)
+    marrow.sim_set_chunk_loaded(s, 0i32, -1i32, -2i32, false)
+    assert !fire(s, ev)
+    marrow.sim_set_chunk_loaded(s, 0i32, -1i32, -2i32, true)
+    assert fire(s, ev)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "host reloads an entire array, retains last good policy, and supports opt out" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_mod_slot_id(s, 1u16, "peaceful-surface")
+    marrow.sim_set_active_mod_slot(s, 1u16)
+    let ev = attempt()
+    set_clock(s, 18000i64)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("rules", r#"[{"Disabled":true},{"Checking_Altitude":true,"Altitude":63,"MoonPhase":1,"Difficulty":3,"Day":true}]"#)
+        on_init()
+    }
+    assert fire(s, ev)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("rules", "[false]")
+        on_config_reload()
+    }
+    assert fire(s, ev)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("rules", "[]")
+        on_config_reload()
+    }
+    assert !fire(s, ev)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "registry and dimension filters use exact biome samples and reset on world change" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_mod_slot_id(s, 1u16, "peaceful-surface")
+    marrow.sim_set_active_mod_slot(s, 1u16)
+    let cfg = r#"{"UseMobFilter":true,"InvertedMobFilter":true,"mobFilter":"minecraft:zombie","UseDimensionFilter":true,"InvertedDimensionFilter":true,"dimensionFilter":"test:dimension","UseBiomeFilter":true,"InvertedBiomeFilter":true,"biomeFilter":".*minecraft:plains.*","Checking_Altitude":true,"Altitude":63}"#
+    let ev = attempt()
+    ev.dim = 4i32
+    marrow.sim_set_chunk_loaded(s, 4i32, -1i32, -2i32, true)
+    assert marrow.sim_set_dimension_name(s, 4i32, "test:dimension")
+    marrow.sim_set_registry_ids(s, marrow.channel_hash("minecraft:entity_type"), ["minecraft:cow", "minecraft:zombie"])
+    marrow.sim_set_registry_ids(s, marrow.channel_hash("minecraft:worldgen/biome"), ["minecraft:desert", "minecraft:plains"])
+    let c = marrow.biome_climate_empty()
+    c.biome_hash = marrow.channel_hash("minecraft:plains")
+    marrow.sim_set_biome_climate(s, 4i32, -1i32, 64i32, -17i32, c)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("rules", cfg)
+        on_init()
+    }
+    assert fire(s, ev)
+    ev.entity_type_hash = marrow.channel_hash("minecraft:cow")
+    assert !fire(s, ev)
+    ev.entity_type_hash = marrow.channel_hash("minecraft:zombie")
+    c.biome_hash = marrow.channel_hash("minecraft:desert")
+    marrow.sim_set_biome_climate(s, 4i32, -1i32, 64i32, -17i32, c)
+    assert !fire(s, ev)
+    c.biome_hash = marrow.channel_hash("minecraft:plains")
+    marrow.sim_set_biome_climate(s, 4i32, -1i32, 64i32, -17i32, c)
+    assert fire(s, ev)
+    // A data reload invalidates both lookup tables, even if the config
+    // string is identical and no world-load callback has run.
+    marrow.sim_set_registry_ids(s, marrow.channel_hash("minecraft:entity_type"), ["minecraft:cow"])
+    marrow.sim_set_data_revision(s, 1u64)
+    assert !fire(s, ev)
+    marrow.sim_set_registry_ids(s, marrow.channel_hash("minecraft:entity_type"), ["minecraft:zombie"])
+    marrow.sim_set_data_revision(s, 2u64)
+    assert fire(s, ev)
+    assert marrow.sim_set_dimension_name(s, 4i32, "test:elsewhere")
+    provide { marrow.SimHost(s) } { on_world_load() }
+    assert !fire(s, ev)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "fixed dimensions share the overworld moon for custom rules" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_mod_slot_id(s, 1u16, "peaceful-surface")
+    marrow.sim_set_active_mod_slot(s, 1u16)
+    let ev = attempt()
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("rules", r#"{"MoonPhase":2,"Checking_Altitude":true,"Altitude":40}"#)
+        on_init()
+    }
+    for dim in [-1i32, 1i32] {
+        ev.dim = dim
+        marrow.sim_set_world_info(s, dim, marrow.world_info_empty())
+        set_clock(s, 6000i64)
+        assert !fire(s, ev)
+        set_clock(s, 30000i64)
+        assert fire(s, ev)
+    }
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}
+
+test "missing data skips dependent rules only" {
+    let s = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_mod_slot_id(s, 1u16, "peaceful-surface")
+    marrow.sim_set_active_mod_slot(s, 1u16)
+    provide { marrow.SimHost(s) } {
+        marrow.Save.cfg_set("rules", r#"[
+            {"UseMobFilter":true,"mobFilter":"test:missing","Checking_Altitude":true,"Altitude":10},
+            {"Checking_BlockLight":true,"BlockLight":1,"InvertedBlockLightChecking":true},
+            {"Checking_Altitude":true,"Altitude":64}
+        ]"#)
+        on_init()
+    }
+    let ev = attempt()
+    assert !fire(s, ev)
+    ev.y = 65.0f64
+    assert fire(s, ev)
+    provide { marrow.SimHost(s) } { on_shutdown() }
+}

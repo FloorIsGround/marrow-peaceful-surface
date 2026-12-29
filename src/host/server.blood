@@ -1,0 +1,189 @@
+namespace peaceful_surface
+
+// These caches contain only stable registry identifiers and filter results.
+// Drop them when the world, datapack revision or rules change.
+priv struct Names {
+    ready: bool = false
+    masks: Map<u64, u64>
+}
+
+priv fn names() -> Names { Names { masks: Map.new<u64, u64>() } }
+
+priv struct Server {
+    book: Book
+    mobs: Names
+    biomes: Names
+    dimensions: Map<i32, u64>
+    revision: u64 = 0u64
+    last_config: Option<str> = .None
+}
+
+priv fn server(move book: Book) -> Server {
+    Server { book: move book, mobs: names(), biomes: names(), dimensions: Map.new<i32, u64>() }
+}
+
+priv fn configure() needs { marrow.Core } {
+    let source = marrow.Core.cfg_get_str("peaceful-surface.rules", "")
+    let .Some(handle) = marrow.state_claim_server<Server>() { server(standard_book()) } else { return }
+    let lease = move handle
+    // Marrow can send several reload notifications while starting a world.
+    if lease.value.last_config is .Some(previous) {
+        if previous == source {
+            marrow.state_release<Server>(move lease)
+            return
+        }
+    }
+    match try parse_rules(source) {
+        .Ok(book) => {
+            let n = rule_count(book)
+            let mode = if book.standard { "default" } else { "custom" }
+            lease.value = server(move book)
+            marrow.Core.log(.Info, "Peaceful Surface ready ($mode, rules=$n)")
+        },
+        .Err(err) => {
+            marrow.Core.log(.Warn, "Ignoring invalid rules. Keeping previous policy. ${err.message}")
+        },
+    }
+    lease.value.last_config = .Some(move source)
+    marrow.state_release<Server>(move lease)
+}
+
+pub fn on_init() needs { marrow.Core } { configure() }
+pub fn on_config_reload() needs { marrow.Core } { configure() }
+
+priv fn clear_names(mut state: Server) {
+    state.mobs = names()
+    state.biomes = names()
+    state.dimensions = Map.new<i32, u64>()
+}
+
+pub fn on_world_load() needs { marrow.Core } {
+    if marrow.state_try_claim_server<Server>() is .Ready { lease } {
+        let s = move lease
+        clear_names(mut s.value)
+        marrow.state_release<Server>(move s)
+    }
+}
+
+pub fn on_shutdown() needs { marrow.Core } { marrow.state_drop_server<Server>() }
+
+priv fn read_names(mut index: Names, registry: str, filters: Selectors) needs { marrow.Data } {
+    let hash = marrow.channel_hash(registry)
+    let probe: [u8; 0] = []
+    let n = marrow.Data.registry_ids(hash, mut probe)
+    if n <= 0i64 || n > 1048576i64 { return }
+    let buf = Vec.filled<u8>(n.to_u64(), 0u8)
+    if marrow.Data.registry_ids(hash, mut buf.view_of_mut()) != n { return }
+    let .Ok(all) = try std.text.from_utf8(buf) else { return }
+    let biome = registry == "minecraft:worldgen/biome"
+    for name in all.lines() {
+        if !name.is_empty() {
+            let mask = if biome { biome_mask(filters, name) } else { name_mask(filters, name) }
+            index.masks.insert(marrow.channel_hash(name), mask)
+        }
+    }
+    index.ready = true
+}
+
+priv fn dimension_mask(mut cache: Map<i32, u64>, dim: i32, filters: Selectors) -> u64 needs { marrow.WorldRead } {
+    if cache.lookup(dim) is .Some(mask) { return mask }
+    let id = if dim == 0i32 { "minecraft:overworld" }
+        else if dim == -1i32 { "minecraft:the_nether" }
+        else if dim == 1i32 { "minecraft:the_end" }
+        else {
+            let bytes: [u8; 512] = [0u8; 512]
+            let n = marrow.WorldRead.dimension_name(dim, mut bytes)
+            if n <= 0i64 || n > 512i64 { return filters.ungated }
+            let .Ok(text) = try std.text.from_utf8_slice(bytes[0u64..n.to_u64()]) else {
+                return filters.ungated
+            }
+            move text
+        }
+    let mask = name_mask(filters, id)
+    cache.insert(dim, mask)
+    mask
+}
+
+priv fn evaluate(mut state: Server, event: marrow.EntitySpawnEvent) -> u64 needs { marrow.WorldRead, marrow.Data } {
+    let dim = event.dim
+    let active = initial_mask(state.book, event.category, event.entity_type_hash, dim)
+    if active == 0u64 { return 0u64 }
+    let unrestricted = state.book.dimensions.ungated & state.book.mobs.ungated & state.book.biomes.ungated
+    if (unrestricted & active) != active {
+        let revision = marrow.Data.data_revision()
+        if revision != state.revision {
+            clear_names(mut state)
+            state.revision = revision
+        }
+    }
+    if (state.book.dimensions.ungated & active) != active {
+        active &= dimension_mask(mut state.dimensions, dim, state.book.dimensions)
+        if active == 0u64 { return 0u64 }
+    }
+    if (state.book.mobs.ungated & active) != active {
+        if !state.mobs.ready {
+            read_names(mut state.mobs, "minecraft:entity_type", state.book.mobs)
+        }
+        active &= state.mobs.masks.lookup(event.entity_type_hash) ?? state.book.mobs.ungated
+        if active == 0u64 { return 0u64 }
+    }
+    let x = std.f64.floor(event.x).to_i32()
+    let y = std.f64.floor(event.y).to_i32()
+    let z = std.f64.floor(event.z).to_i32()
+    if (state.book.biomes.ungated & active) != active {
+        if !state.biomes.ready {
+            read_names(mut state.biomes, "minecraft:worldgen/biome", state.book.biomes)
+        }
+        let climate = marrow.WorldRead.biome_climate_at(dim, x, y, z)
+        if climate is .Some(c) {
+            active &= state.biomes.masks.lookup(c.biome_hash) ?? state.book.biomes.ungated
+        } else { active &= state.book.biomes.ungated }
+        if active == 0u64 { return 0u64 }
+    }
+    let clock = conditions(6000i64, 0.0f32, 0.0f32, 0u8, dim)
+    if (active & state.book.clock_mask) != 0u64 {
+        if marrow.WorldRead.world_info(dim) is .Some(info) {
+            let ticks = info.day_time
+            // In v1a vanilla dimensions shared a day counter. Neither fixed
+            // dimension supplies this counter through the new clock API.
+            if (dim == -1i32 || dim == 1i32) && (active & state.book.moon_mask) != 0u64 {
+                if marrow.WorldRead.world_info(0i32) is .Some(overworld) {
+                    ticks = overworld.day_time
+                } else { active &= state.book.moon_mask ^ std.u64.MAX }
+            }
+            clock = conditions(ticks, info.rain, info.thunder, info.difficulty, dim)
+        } else {
+            active &= state.book.clock_mask ^ std.u64.MAX
+        }
+    }
+    let block = 0u8
+    let sky = 0u8
+    if (active & state.book.light_mask) != 0u64 {
+        // An unmirrored chunk reports the same values as total darkness.
+        if marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) {
+            let (b, s) = marrow.WorldRead.light_at(dim, x, y, z)
+            block = b
+            sky = s
+        } else {
+            active &= state.book.light_mask ^ std.u64.MAX
+        }
+    }
+    denial(state.book, active, sample(clock, y, block, sky))
+}
+
+priv fn natural_check(event: marrow.EntitySpawnEvent) -> bool {
+    event.reason == marrow.SPAWN_REASON_NATURAL &&
+        (event.kind == marrow.SPAWN_KIND_CHECK || event.kind == marrow.SPAWN_KIND_PHANTOM) &&
+        (event.flags & (marrow.SPAWN_FLAG_CANCELLED | marrow.SPAWN_FLAG_CHUNK_GEN)) == 0u8
+}
+
+pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+    let .Some(event) = marrow.WorldRead.entity_spawn_event() else { return }
+    if !natural_check(event) { return }
+    if marrow.state_try_claim_server<Server>() is .Ready { lease } {
+        let state = move lease
+        let denied = evaluate(mut state.value, event)
+        marrow.state_release<Server>(move state)
+        if denied != 0u64 { marrow.Core.cancel_event() }
+    }
+}

@@ -1,0 +1,52 @@
+namespace surface_witness
+
+// Test-only mod, ordered after the port. Never calls cancel_event.
+priv struct Seen {
+    keys: Set<str>
+    checks: u32 = 0u32
+    vetoes: u32 = 0u32
+    finalized: u32 = 0u32
+}
+
+pub fn on_shutdown() needs { marrow.Core } {
+    if marrow.state_try_claim_server<Seen>() is .Ready { lease } {
+        marrow.Core.log(.Info, "TOTAL checks=${lease.value.checks} vetoes=${lease.value.vetoes} finalizations=${lease.value.finalized}")
+        marrow.state_release<Seen>(move lease)
+    }
+    marrow.state_drop_server<Seen>()
+}
+
+pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead } {
+    let .Some(ev) = marrow.WorldRead.entity_spawn_event() else { return }
+    if ev.reason != marrow.SPAWN_REASON_NATURAL || (ev.flags & marrow.SPAWN_FLAG_CHUNK_GEN) != 0u8 { return }
+    if ev.kind != marrow.SPAWN_KIND_CHECK && ev.kind != marrow.SPAWN_KIND_FINALIZE { return }
+    let x = std.f64.floor(ev.x).to_i32()
+    let y = std.f64.floor(ev.y).to_i32()
+    let z = std.f64.floor(ev.z).to_i32()
+    let (block, sky) = marrow.WorldRead.light_at(ev.dim, x, y, z)
+    let veto = (ev.flags & marrow.SPAWN_FLAG_CANCELLED) != 0u8
+    let stage = if ev.kind == marrow.SPAWN_KIND_CHECK { "check" } else { "finalize" }
+    let slime = ev.entity_type_hash == marrow.channel_hash("minecraft:slime")
+    let .Some(w) = marrow.WorldRead.world_info(ev.dim) else { return }
+    let t = w.day_time % 24000i64
+    let .Some(handle) = marrow.state_claim_server<Seen>() { Seen { keys: Set.new<str>() } } else { return }
+    let l = move handle
+    if ev.kind == marrow.SPAWN_KIND_FINALIZE { l.value.finalized += 1u32 }
+    else {
+        l.value.checks += 1u32
+        if veto { l.value.vetoes += 1u32 }
+    }
+    let plains = if marrow.WorldRead.biome_climate_at(ev.dim, x, y, z) is .Some(c) {
+        c.biome_hash == marrow.channel_hash("minecraft:plains")
+    } else { false }
+    let day = w.day_time / 24000i64
+    let diff = w.difficulty
+    let wet = w.rain > 0.2f32
+    let storm = w.thunder > 0.9f32
+    let record = "WITNESS $stage veto=$veto cat=${ev.category} slime=$slime sky=$sky block=$block dim=${ev.dim} y=$y time=$t day=$day plains=$plains diff=$diff wet=$wet storm=$storm"
+    if !l.value.keys.contains(record) {
+        marrow.Core.log(.Info, "$record type=${ev.entity_type_hash} x=$x z=$z")
+        let _ = l.value.keys.insert(move record)
+    }
+    marrow.state_release<Seen>(move l)
+}

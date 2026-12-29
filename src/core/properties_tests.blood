@@ -1,0 +1,72 @@
+namespace peaceful_surface
+
+// Keep allocation checks in a test wrapper so the compiler can inline the
+// decision functions in a fused mod.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fast_path(b: Book, cat: u8, mob: u64, dim: i32, time: i64, rain: f32, storm: f32, block: u8, sky: u8) -> bool {
+    let mask = initial_mask(b, cat, mob, dim)
+    if mask == 0u64 { return false }
+    let env = conditions(time, rain, storm, 2u8, dim)
+    denial(b, mask, sample(env, 70i32, block, sky)) > 0u64
+}
+
+test "property default policy agrees with scalar checks" (seed: u64, mut t: std.Tape) {
+    let book = standard_book()
+    let slime = std.hash.xxh64("minecraft:slime", 0u64)
+    let zombie = std.hash.xxh64("minecraft:zombie", 0u64)
+    for i in 0u64..32u64 {
+        let night = (i + (seed % 2u64)) % 2u64 == 0u64
+        let tick = if night { 18000i64 } else { 6000i64 }
+        let weather = t.pick(3u64)
+        let rain = if weather > 0u64 { 1.0f32 } else { 0.0f32 }
+        let storm = if weather == 2u64 { 1.0f32 } else { 0.0f32 }
+        let shade = if weather == 2u64 { 10u8 } else if night { 11u8 }
+            else if weather == 1u64 { 3u8 } else { 0u8 }
+        let cat = if t.pick(4u64) == 0u64 { t.pick(8u64).to_u8() } else { 0u8 }
+        let mob = if t.pick(5u64) == 0u64 { slime } else { zombie }
+        let dim = if t.pick(2u64) == 0u64 { 0i32 } else { t.pick(4u64).to_i32() - 1i32 }
+        let sky = t.pick(16u64).to_u8()
+        let block = if t.pick(2u64) == 0u64 { 0u8 } else { t.pick(16u64).to_u8() }
+        let reference = cat == 0u8 && mob != slime && dim != 1i32 && dim != -1i32 &&
+            (block > 0u8 || sky > shade)
+        assert fast_path(book, cat, mob, dim, tick, rain, storm, block, sky) == reference
+    }
+}
+
+test "property threshold direction and rule priority" (seed: u64, mut t: std.Tape) {
+    let cutoff = t.pick(512u64).to_i32() - 128i32
+    let low = t.pick(16u64).to_i32()
+    let flip = (seed % 2u64) == 0u64
+    let cfg = "[{\"Checking_Altitude\":true,\"Altitude\":$cutoff,\"InvertedAltitudeChecking\":$flip},{\"Checking_BlockLight\":true,\"BlockLight\":$low}]"
+    let b = parse_rules(cfg)?
+    let env = conditions(6000i64, 0.0f32, 0.0f32, 2u8, 0i32)
+    for offset in [-1i32, 0i32, 1i32] {
+        let y = cutoff + offset
+        let block = t.pick(16u64).to_u8()
+        let expected = if (flip && y <= cutoff) || (!flip && y > cutoff) { 1u64 }
+            else if block.to_i32() > low { 2u64 } else { 0u64 }
+        assert check_at(b, sample(env, y, block, 15u8)) == expected
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn match_checked(p: IdPattern, id: str) -> bool { matches_id(p, id) }
+
+test "property malformed input and prefix matching" (seed: u64, mut t: std.Tape) {
+    let alphabet = r#"[]{}()\|.?+*^$:-,123abcswz"#
+    let raw = std.bytes.Bytes.new()
+    for _ in 0u64..t.pick(80u64) {
+        raw.push_byte(alphabet.byte(t.pick(alphabet.len())))
+    }
+    let pattern = raw.to_str()?
+    let _ = try parse_rules(pattern)
+    if (try compile_id(pattern)) is .Ok(p) {
+        let id = if seed % 2u64 == 0u64 { "minecraft:zombie" } else { "abcc:abc" }
+        assert match_checked(p, id) == matches_id(compile_id(pattern)?, id)
+    }
+    let prefix = t.pick(17u64)
+    let name = "minecraft:zombie"
+    let literal = name[0u64..prefix]
+    assert match_checked(compile_id(literal)?, name)
+    assert match_checked(compile_id(literal)?, "minecraft:slime") == (prefix <= 10u64)
+}

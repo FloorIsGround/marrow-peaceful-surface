@@ -1,0 +1,161 @@
+namespace peaceful_surface
+
+priv fn allowed_rules(b: Book, cat: u8, mob: str, dim: i32, dimension: str, biome: str) -> u64 {
+    let m = initial_mask(b, cat, std.hash.xxh64(mob, 0u64), dim)
+    if b.standard { return m }
+    m & name_mask(b.mobs, mob) & name_mask(b.dimensions, dimension) & biome_mask(b.biomes, biome)
+}
+
+priv fn check_at(b: Book, s: Sample) -> u64 {
+    denial(b, allowed_rules(b, 0u8, "minecraft:zombie", 0i32, "minecraft:overworld", "minecraft:plains"), s)
+}
+
+test "fresh install agrees with equivalent explicit rules over every light pair" {
+    let book = parse_rules("")?
+    let json = parse_rules(r#"{"Monster":true,"Checking_LightLevel":true,"LightLevel":0,"UseMobFilter":true,"mobFilter":"(\\bminecraft:slime\\b)","UseDimensionFilter":true,"dimensionFilter":"(\\bminecraft:the_end\\b)|(\\bminecraft:the_nether\\b)"}"#)?
+    for dim in [-1i32, 0i32, 1i32, 17i32] {
+        let key = if dim == -1i32 { "minecraft:the_nether" } else if dim == 1i32 { "minecraft:the_end" }
+            else if dim == 0i32 { "minecraft:overworld" } else { "test:dimension" }
+        for cat in 0u8..8u8 {
+            for id in ["minecraft:zombie", "minecraft:slime", "minecraft:magma_cube", "minecraft:cow", "test:slime"] {
+                let a = allowed_rules(book, cat, id, dim, key, "minecraft:plains")
+                let b = allowed_rules(json, cat, id, dim, key, "minecraft:plains")
+                assert a == b
+                assert (a != 0u64) == (id != "minecraft:slime" && cat == 0u8 && dim != -1i32 && dim != 1i32)
+            }
+        }
+    }
+    for ticks in [6000i64, 18000i64] {
+        let env = conditions(ticks, 0.0f32, 0.0f32, 3u8, 0i32)
+        for sky in 0u8..16u8 {
+            for block in 0u8..16u8 {
+                let s = sample(env, 99i32, block, sky)
+                assert denial(book, 1u64, s) == denial(json, 1u64, s)
+                assert (denial(book, 1u64, s) != 0u64) == (block > 0u8 || sky > env.shade.to_u8())
+            }
+        }
+    }
+}
+
+test "strict over, inverted at or below, signed altitudes, channels and overlap" {
+    let b = parse_rules(r#"[
+        {"Checking_Altitude":true,"Altitude":-20,"InvertedAltitudeChecking":true},
+        {"Checking_BlockLight":true,"BlockLight":3},
+        {"Checking_SkyLight":true,"SkyLight":2},
+        {"Checking_LightLevel":true,"LightLevel":1,"InvertedLightLevelChecking":true}
+    ]"#)?
+    let env = conditions(18000i64, 0.0f32, 0.0f32, 2u8, 0i32)
+    assert check_at(b, sample(env, -20i32, 4u8, 15u8)) == 1u64
+    assert check_at(b, sample(env, -19i32, 4u8, 15u8)) == 2u64
+    assert check_at(b, sample(env, 60i32, 3u8, 14u8)) == 3u64
+    assert check_at(b, sample(env, 60i32, 1u8, 12u8)) == 4u64
+    assert check_at(b, sample(env, 60i32, 3u8, 13u8)) == 0u64
+    let other = parse_rules(r#"{"Checking_BlockLight":true,"BlockLight":2,"InvertedBlockLightChecking":true,"Checking_SkyLight":true,"InvertedSkyLightChecking":true,"SkyLight":3}"#)?
+    assert check_at(other, sample(env, 0i32, 3u8, 15u8)) == 0u64
+    assert check_at(other, sample(env, 0i32, 2u8, 15u8)) == 1u64
+    assert check_at(other, sample(env, 0i32, 3u8, 14u8)) == 1u64
+}
+
+test "disabled rules, no checks and multiple independent vetoes" {
+    let b = parse_rules(r#"[
+        {"Disabled":true,"Night":true},
+        {"Monster":true},
+        {"Checking_Altitude":true,"Altitude":100},
+        {"Day":true,"DisabledWhenRaining":true},
+        {"Checking_BlockLight":true,"BlockLight":4}
+    ]"#)?
+    let noon = conditions(6000i64, 0.0f32, 0.0f32, 2u8, 0i32)
+    let night = conditions(18000i64, 0.0f32, 0.0f32, 2u8, 0i32)
+    let wet = conditions(18000i64, 1.0f32, 0.0f32, 2u8, 0i32)
+    assert check_at(b, sample(noon, 100i32, 0u8, 15u8)) == 0u64
+    assert check_at(b, sample(night, 101i32, 0u8, 0u8)) == 3u64
+    assert check_at(b, sample(night, 100i32, 0u8, 0u8)) == 4u64
+    assert check_at(b, sample(wet, 100i32, 4u8, 0u8)) == 0u64
+    assert check_at(b, sample(wet, 100i32, 5u8, 0u8)) == 5u64
+}
+
+test "disabled weather differs from required weather and combines with day" {
+    let b = parse_rules(r#"[
+        {"Day":true,"DisabledWhenNight":true},
+        {"Night":true,"DisabledWhenDay":true},
+        {"Thundering":true,"DisabledWhenSunny":true},
+        {"Sunny":true,"DisabledWhenRaining":true},
+        {"Raining":true,"DisabledWhenThundering":true},
+        {"Sunny":true,"Raining":true}
+    ]"#)?
+    let dry = sample(conditions(6000i64, 0.0f32, 0.0f32, 2u8, 0i32), 64i32, 0u8, 15u8)
+    let wet = sample(conditions(18000i64, 1.0f32, 0.0f32, 2u8, 0i32), 64i32, 0u8, 15u8)
+    let storm = sample(conditions(6000i64, 1.0f32, 1.0f32, 2u8, 0i32), 64i32, 0u8, 15u8)
+    assert check_at(b, dry) == 5u64
+    assert check_at(b, wet) == 3u64
+    assert check_at(b, storm) == 6u64
+}
+
+test "phase, difficulty and numeric domains" {
+    let book = parse_rules(r#"{"MoonPhase":2,"Difficulty":3,"Night":true}"#)?
+    let invalid = parse_rules(r#"{"MoonPhase":-1,"Difficulty":5,"Night":true}"#)?
+    for d in 0u8..4u8 {
+        for phase in 0i64..8i64 {
+            let env = conditions(phase * 24000i64 + 6000i64, 0.0f32, 0.0f32, d, 0i32)
+            let s = sample(env, 45i32, 0u8, 0u8)
+            assert (check_at(book, s) > 0u64) == (phase == 1i64 && d == 2u8)
+            assert check_at(invalid, s) == 1u64
+        }
+    }
+}
+
+test "independent name filters and categorical intersections" {
+    let b = parse_rules(r#"[
+        {"Monster":true,"UseMobFilter":true,"mobFilter":"minecraft:slime","UseDimensionFilter":true,"dimensionFilter":"minecraft:the_(nether|end)","Day":true},
+        {"Living":true,"Animal":true,"UseMobFilter":true,"InvertedMobFilter":true,"mobFilter":"minecraft:(cow|sheep)","Day":true},
+        {"UseBiomeFilter":true,"InvertedBiomeFilter":true,"biomeFilter":".*:plains","UseDimensionFilter":true,"InvertedDimensionFilter":true,"dimensionFilter":"minecraft:overworld","Night":true},
+        {"Animal":true,"Monster":true,"Day":true}
+    ]"#)?
+    assert allowed_rules(b, 0u8, "minecraft:slime", 0i32, "minecraft:overworld", "minecraft:plains") == 4u64
+    assert allowed_rules(b, 0u8, "minecraft:spider", 0i32, "minecraft:overworld", "minecraft:plains") == 5u64
+    assert allowed_rules(b, 0u8, "minecraft:spider", -1i32, "minecraft:the_nether", "minecraft:plains") == 0u64
+    assert allowed_rules(b, 1u8, "minecraft:cow", 0i32, "minecraft:overworld", "minecraft:desert") == 2u64
+    assert allowed_rules(b, 7u8, "minecraft:villager", 0i32, "minecraft:overworld", "minecraft:desert") == 0u64
+    assert allowed_rules(b, 255u8, "x:mob", 0i32, "minecraft:overworld", "minecraft:plains") == 0u64
+}
+
+test "bad configurations cannot be partially installed" {
+    for invalid in [r#"{"Monster":"false"}"#, r#"{"Altitude":1.5}"#, r#"{"UseMobFilter":true}"#,
+        r#"{"Checking_Altitude":1}"#, r#"[{},{"UseDimensionFilter":true,"dimensionFilter":"("}]"#,
+        r#"{"UseLunarNameFilter":true}"#, "[null]", "false", "[", "not json", "[1,2]"] {
+        assert (try parse_rules(invalid)).is_err()
+    }
+    let raw = "["
+    for i in 0u64..64u64 {
+        if i != 0u64 { raw.push(",") }
+        raw.push("{}")
+    }
+    let last = raw.clone()
+    last.push("]")
+    assert rule_count(parse_rules(last)?) == 64u64
+    raw.push(",{}]")
+    assert (try parse_rules(raw)).is_err()
+    assert rule_count(parse_rules("[]")?) == 0u64
+}
+
+test "biome matching begins at the holder prefix in v1a" {
+    let b = parse_rules(r#"[
+        {"UseBiomeFilter":true,"InvertedBiomeFilter":true,"biomeFilter":"minecraft:plains"},
+        {"UseBiomeFilter":true,"InvertedBiomeFilter":true,"biomeFilter":".*minecraft:plains\\]"},
+        {"UseBiomeFilter":true,"InvertedBiomeFilter":true,"biomeFilter":"^Reference.*worldgen/biome"},
+        {"UseBiomeFilter":true,"InvertedBiomeFilter":true,"biomeFilter":".*minecraft:plains$"},
+        {"UseBiomeFilter":true,"biomeFilter":".*minecraft:plains\\b"}
+    ]"#)?
+    assert biome_mask(b.biomes, "minecraft:plains") == 6u64
+    assert biome_mask(b.biomes, "minecraft:desert") == 20u64
+}
+
+test "rule 64 remains active at the highest bit" {
+    let config = "["
+    for _ in 0u64..63u64 { config.push("{\"Disabled\":true},") }
+    config.push("{\"Monster\":true,\"Checking_Altitude\":true,\"Altitude\":63}]")
+    let b = parse_rules(config)?
+    let env = conditions(18000i64, 0.0f32, 0.0f32, 1u8, 0i32)
+    assert check_at(b, sample(env, 63i32, 0u8, 0u8)) == 0u64
+    assert check_at(b, sample(env, 64i32, 0u8, 0u8)) == 64u64
+}

@@ -1,0 +1,47 @@
+namespace peaceful_surface
+
+test "default filters select whole resource IDs and respect boundaries" {
+    let p = compile_id(r#"(\bminecraft:the_end\b)|(\bminecraft:the_nether\b)"#)?
+    assert matches_id(p, "minecraft:the_end")
+    assert matches_id(p, "minecraft:the_nether")
+    assert !matches_id(p, "minecraft:the_end_islands")
+    assert !matches_id(p, "minecraft:overworld")
+    assert !matches_id(compile_id("ombi")?, "minecraft:zombie")
+    assert matches_id(compile_id("minecraft:zom")?, "minecraft:zombie")
+    assert !matches_id(compile_id(r#"minecraft:zom$"#)?, "minecraft:zombie")
+    assert !matches_id(compile_id(r#"minecraft:zom\b"#)?, "minecraft:zombie")
+    assert matches_id(compile_id(r#"^minecraft:(?:zombie|spider)(_villager)?$"#)?, "minecraft:zombie_villager")
+}
+
+test "class ranges, wildcard, punctuation, repeated empty branches" {
+    assert matches_id(compile_id(r#"\B"#)?, "")
+    assert !matches_id(compile_id(r#"\b"#)?, "")
+    assert matches_id(compile_id("[a-z_]+:.*")?, "my_mod:one/two")
+    assert matches_id(compile_id(r#"\w+:[^/]+/a\d+"#)?, "abc_123:x.y/a567")
+    assert !matches_id(compile_id(r#"\w+:[^/]+/a\d+"#)?, "abc_123:x/y/a567")
+    assert matches_id(compile_id("((a?|a*)*)*b")?, "aaaaab")
+    assert !matches_id(compile_id("((a?|a*)*)*b")?, "aaaaaaaaaaaaaaa")
+    assert matches_id(compile_id(r#"a\.b"#)?, "a.b")
+    assert !matches_id(compile_id(r#"a\.b"#)?, "axb")
+}
+
+test "reject malformed or unsupported expressions" {
+    for s in ["(bad", "[z-a]", "[x", "**", "(?=x)", ")", "[]", r#"\1"#, r#"foo\"#] {
+        assert (try compile_id(s)).is_err()
+    }
+}
+
+test "bounded repetitions and nested fragments terminate" {
+    let id = compile_id(r#"^(ab|c){2,4}x\d{2}$"#)?
+    assert matches_id(id, "abcx12")
+    assert matches_id(id, "ababcabx00")
+    assert !matches_id(id, "cccccx91")
+    assert !matches_id(id, "cx00")
+    assert matches_id(compile_id(r#"(ab){2,}$"#)?, "ababab")
+    assert !matches_id(compile_id(r#"(ab){2,}$"#)?, "ab")
+    assert matches_id(compile_id(r#"a{0}b{0,2}c{0,}$"#)?, "bccc")
+    assert matches_id(compile_id(r#"^(a{1,2}b?){2}$"#)?, "aaba")
+    assert (try compile_id("a{1,0}")).is_err()
+    assert (try compile_id("(x{200}){200}")).is_err()
+    assert (try compile_id("a{99999999999999999999}")).is_err()
+}

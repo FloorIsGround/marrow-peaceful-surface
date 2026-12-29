@@ -1,0 +1,114 @@
+namespace peaceful_surface
+
+// Preserve the v1a option spelling, including the lowercase filter strings.
+// A sparse custom rule has all switches off until explicitly enabled.
+
+priv fn flag(obj: Map<str, std.json.Value>, key: str) -> bool fails { RuleError } {
+    let .Some(v) = obj.get_view(key) else { return false }
+    let .Some(b) = v.as_bool() else { fail RuleError { message: "$key needs a boolean" } }
+    b
+}
+
+priv fn integer(obj: Map<str, std.json.Value>, key: str) -> i32 fails { RuleError } {
+    let .Some(v) = obj.get_view(key) else { return 0i32 }
+    let .Some(n) = v.as_i64() else { fail RuleError { message: "$key needs an integer" } }
+    if n < -2147483648i64 || n > 2147483647i64 { fail RuleError { message: "$key out of range" } }
+    n.to_i32()
+}
+
+priv fn number_filter(obj: Map<str, std.json.Value>, key: str, maximum: i32) -> u8 fails { RuleError } {
+    let n = integer(obj, key)?
+    if n > 0i32 && n <= maximum { n.to_u8() } else { 0u8 }
+}
+
+priv fn limit(obj: Map<str, std.json.Value>, key: str) -> Limit fails { RuleError } {
+    Limit {
+        enabled: flag(obj, "Checking_$key")?
+        inverted: flag(obj, "Inverted${key}Checking")?
+        threshold: integer(obj, key)?
+    }
+}
+
+priv fn read_when(obj: Map<str, std.json.Value>, prefix: str) -> u8 fails { RuleError } {
+    let bits = 0u8
+    if flag(obj, "${prefix}Day")? { bits |= DAY }
+    if flag(obj, "${prefix}Night")? { bits |= NIGHT }
+    if flag(obj, "${prefix}Sunny")? { bits |= SUN }
+    if flag(obj, "${prefix}Raining")? { bits |= RAIN }
+    if flag(obj, "${prefix}Thundering")? { bits |= THUNDER }
+    bits
+}
+
+priv fn selector(mut set: Selectors, bit: u64, obj: Map<str, std.json.Value>, name: str, key: str) fails { RuleError } {
+    if !flag(obj, "Use${name}Filter")? {
+        set.ungated |= bit
+        return
+    }
+    let .Some(value) = obj.get_view(key) else { fail RuleError { message: "missing $key" } }
+    let .Some(raw) = value.as_str_view() else { fail RuleError { message: "$key needs a string" } }
+    let inverse = flag(obj, "Inverted${name}Filter")?
+    let pattern = compile_id(raw)?
+    set.filters.push(NameFilter { bit, inverted: inverse, pattern: move pattern })
+}
+
+priv fn append_rule(mut b: Book, obj: Map<str, std.json.Value>) fails { RuleError } {
+    let bit = 1u64 << b.checks.len()
+    if flag(obj, "Disabled")? {
+        b.checks.push(Check {})
+        return
+    }
+    let check = Check {
+        light: limit(obj, "LightLevel")?
+        block: limit(obj, "BlockLight")?
+        sky: limit(obj, "SkyLight")?
+        altitude: limit(obj, "Altitude")?
+        require: read_when(obj, "")?
+        disable: read_when(obj, "DisabledWhen")?
+        difficulty: number_filter(obj, "Difficulty", 4i32)?
+        moon: number_filter(obj, "MoonPhase", 8i32)?
+    }
+    // Bloodmoon is optional in v1a. A server without it behaves as if inactive.
+    let _ = flag(obj, "DisabledUnderBloodmoon")?
+    // Named lunar events were introduced after the target release.
+    if flag(obj, "UseLunarNameFilter")? {
+        fail RuleError { message: "named lunar events are outside v1a" }
+    }
+    let living = flag(obj, "Living")?
+    let monster = flag(obj, "Monster")?
+    let animal = flag(obj, "Animal")?
+    for i in 0u64..8u64 {
+        if living && i == 7u64 { continue }
+        if monster && i != 0u64 { continue }
+        if animal && i != 1u64 && i != 7u64 { continue }
+        b.classes[i] |= bit
+    }
+    if check.moon != 0u8 { b.moon_mask |= bit }
+    if check.light.enabled || check.block.enabled || check.sky.enabled { b.light_mask |= bit }
+    if check.light.enabled || check.sky.enabled || check.require != 0u8 || check.disable != 0u8 ||
+        check.difficulty != 0u8 || check.moon != 0u8 { b.clock_mask |= bit }
+    selector(mut b.mobs, bit, obj, "Mob", "mobFilter")?
+    selector(mut b.dimensions, bit, obj, "Dimension", "dimensionFilter")?
+    selector(mut b.biomes, bit, obj, "Biome", "biomeFilter")?
+    b.checks.push(check)
+}
+
+/// Parse one complete configuration before replacing the previous policy.
+/// Blank selects the built-in rule. An explicit [] disables all checks.
+pub fn parse_rules(raw: str) -> Book fails { RuleError } {
+    if raw.len() > 65536u64 { fail RuleError { message: "rules exceed 64 KiB" } }
+    let text = raw.trim()
+    if text.is_empty() { return standard_book() }
+    let src = if text.starts_with("{") { "[$text]" } else { move text }
+    let .Ok(objects) = try std.json.decode<Vec<Map<str, std.json.Value>>>(src) else {
+        fail RuleError { message: "expected a JSON rule object or array of objects" }
+    }
+    if objects.len() > 64u64 { fail RuleError { message: "maximum 64 rules" } }
+    let b = empty_book()
+    for obj in objects {
+        if (try append_rule(mut b, obj)) is .Err(err) {
+            let index = b.checks.len() + 1u64
+            fail RuleError { message: "rule $index - ${err.message}" }
+        }
+    }
+    b
+}

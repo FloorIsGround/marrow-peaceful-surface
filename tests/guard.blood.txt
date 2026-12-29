@@ -1,0 +1,10 @@
+namespace early_guard
+
+// Separate veto in the mixed-mod test. The production mod never calls this.
+pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead } {
+    let .Some(ev) = marrow.WorldRead.entity_spawn_event() else { return }
+    if ev.kind == marrow.SPAWN_KIND_CHECK && ev.reason == marrow.SPAWN_REASON_NATURAL &&
+        ev.category == marrow.MOB_CAT_CREATURE && (ev.flags & marrow.SPAWN_FLAG_CHUNK_GEN) == 0u8 {
+        marrow.Core.cancel_event()
+    }
+}

@@ -1,0 +1,40 @@
+"""Convert one or more v1a JSON rule files to one Marrow bcfg line on stdout."""
+import argparse
+import json
+from pathlib import Path
+
+
+def reject_constant(text):
+    raise ValueError(f"unsupported number {text}")
+
+
+def read_rules(paths):
+    result = []
+    for path in paths:
+        raw = json.loads(path.read_text("utf-8-sig"), parse_constant=reject_constant)
+        for rule in raw if isinstance(raw, list) else [raw]:
+            if not isinstance(rule, dict):
+                raise ValueError(f"{path} contains a non-object rule")
+            if rule.get("UseLunarNameFilter") and not rule.get("Disabled"):
+                raise ValueError("named lunar events are outside v1a")
+            result.append(rule)
+            if len(result) > 64:
+                raise ValueError("more than 64 rules")
+    encoded = json.dumps(result, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    if len(encoded) > 65536:
+        raise ValueError("more than 64 KiB of JSON")
+    return encoded
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("files", type=Path, nargs="+")
+    args = parser.parse_args()
+    try:
+        print("rules = " + read_rules(args.files))
+    except (OSError, ValueError, RecursionError) as err:
+        parser.error(str(err))
+
+
+if __name__ == "__main__":
+    main()

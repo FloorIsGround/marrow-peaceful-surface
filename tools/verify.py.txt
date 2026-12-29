@@ -1,0 +1,121 @@
+"""Run the port's local checks in a temporary directory, with no game launch."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args, cwd, capture=False):
+    print("+", *args, flush=True)
+    result = subprocess.run(args, cwd=cwd, check=True, text=True,
+                            stdout=subprocess.PIPE if capture else None)
+    return result.stdout
+
+
+def inspect(path, *options):
+    data = json.loads(run("marrow", "inspect", path, *options, "--json",
+                          cwd=path.parent, capture=True))
+    if not data.get("ok"):
+        raise RuntimeError(data)
+    return data
+
+
+def pure_checks(tmp, cases):
+    core = tmp / "core"
+    shutil.copytree(ROOT / "src/core", core)
+    (core / "package.blood").write_text('Package { name: "peaceful_surface", caps: [] }\n')
+    run("blood", "check", cwd=core)
+    run("blood", "lint", cwd=core)
+    run("blood", "test", cwd=core)
+    if cases:
+        run("blood", "test", "-k", "property", "--fuzz", str(cases), cwd=core)
+    shutil.copyfile(ROOT / "tests/benchmark.blood.txt", core / "bench_tests.blood")
+    run("blood", "test", "-k", "benchmark", "--engine", "native", cwd=core)
+    run("blood", "bench", "--samples", "17", "--warmup-ms", "60", "--min-ms", "50", cwd=core)
+
+
+def sdk_lint(tmp, sdk):
+    # Blood resolves unloaded files relative to the workspace in this mode.
+    ws = tmp / "lint"
+    shutil.copytree(sdk, ws)
+    workspace = ws / "workspace.blood"
+    workspace.write_text(workspace.read_text().replace("members: [", 'members: [\n        "port",', 1))
+    mod = ws / "port"
+    shutil.copytree(ROOT / "src", mod / "src")
+    shutil.copyfile(ROOT / "marrow.blood", mod / "marrow.blood")
+    package = (ROOT / "package.blood").read_text()
+    (mod / "package.blood").write_text(package.replace('"marrow.blood"', '"port/marrow.blood"'))
+    run("blood", "lint", "port/", cwd=ws)
+
+
+def mod_checks(tmp, sdk):
+    sdk_lint(tmp, sdk)
+    run("marrow", "check", ROOT, "--sandbox", "--strict-wiring", "--blood",
+        "--db", tmp / "check-db", cwd=tmp)
+    run("marrow", "test", ROOT, "--sdk", sdk, "--db", tmp / "test-db", cwd=tmp)
+    dist = tmp / "dist"
+    dist.mkdir()
+    run("marrow", "pack", ROOT, "-o", dist, "--sdk", sdk, "--db", tmp / "pack-db", cwd=tmp)
+    archive, = dist.glob("*.marrow")
+    expected = {"LICENSE", "LICENSE-upstream.txt", "README.md", "package.blood", "marrow.blood"}
+    expected.update(p.relative_to(ROOT).as_posix() for p in (ROOT / "src").rglob("*.blood"))
+    with ZipFile(archive) as package:
+        if sorted(package.namelist()) != sorted(expected) or package.testzip() is not None:
+            raise RuntimeError("unexpected or damaged source package entries")
+    report = inspect(archive, "--members")
+    member, = report["members"]
+    if (report["member_errors"] or member["id"] != "peaceful-surface" or
+            member["side"] != "Server" or set(member["caps"]) != {"WorldRead", "WorldWrite"} or
+            set(member["hooks"]) != {"Init", "Shutdown", "WorldLoad", "ConfigReload", "EntitySpawn"}):
+        raise RuntimeError(report)
+    clot = dist / "peaceful-surface.clot"
+    run("marrow", "fuse", ROOT, "--sandbox", "--check-sides", "--compile", "--sdk", sdk,
+        "--db", tmp / "fuse-db", "-o", clot, cwd=tmp)
+    report = inspect(clot)
+    if (not report["digest_ok"] or report["mc"] != "26.4.1" or not report["native_platforms"]
+            or report["assets"] != 0 or report["mod_count"] != 1):
+        raise RuntimeError(report)
+    run("marrow", "fuzz", "--clot", clot, "--runs", "40", "--steps", "40",
+        "--seed", "6027513", "--fault-rate", "0.1", cwd=tmp)
+
+
+def converter_check(tmp):
+    one = tmp / "one.json"
+    two = tmp / "two.json"
+    one.write_text('{"Monster":true}', encoding="utf-8-sig")
+    two.write_text('[{"Animal":true},{"Disabled":true}]')
+    line = run(sys.executable, ROOT / "tools/convert.py.txt", one, two, cwd=tmp, capture=True)
+    expected = [{"Monster": True}, {"Animal": True}, {"Disabled": True}]
+    if not line.startswith("rules = ") or json.loads(line[8:]) != expected:
+        raise RuntimeError("JSON conversion lost a field or changed order")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pure", action="store_true", help="skip Marrow and SDK checks")
+    parser.add_argument("--fuzz", default=1024, type=int, help="Blood candidates per property")
+    args = parser.parse_args()
+    if not args.pure and not os.getenv("MARROW_SDK"):
+        parser.error("set MARROW_SDK to the SDK directory of the runtime under test")
+    os.environ.setdefault("BLOOD_JOBS", "2")
+    os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
+    with TemporaryDirectory(prefix="surface-") as path:
+        tmp = Path(path)
+        run("blood", "--version", cwd=tmp)
+        converter_check(tmp)
+        pure_checks(tmp, args.fuzz)
+        if not args.pure:
+            run("marrow", "--version", cwd=tmp)
+            mod_checks(tmp, Path(os.environ["MARROW_SDK"]).resolve())
+    print("Verification passed")
+
+
+if __name__ == "__main__":
+    main()

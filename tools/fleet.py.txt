@@ -1,0 +1,379 @@
+"""Reproduce individual acceptance cases on an existing, isolated marrow-fleet."""
+import argparse
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = "0.3.25"
+FAIL = ["TRAP_", "CMD_EXEC_FAIL", "[Marrow/peaceful-surface WARN]",
+        "[Marrow/peaceful-surface ERROR]", "[Marrow/surface-witness WARN]",
+        "[Marrow/surface-witness ERROR]", "Unknown or incomplete command"]
+CUSTOM = [
+    dict(Monster=True, UseMobFilter=True, InvertedMobFilter=True, mobFilter="minecraft:.*",
+         UseDimensionFilter=True, InvertedDimensionFilter=True, dimensionFilter="minecraft:overworld",
+         UseBiomeFilter=True, InvertedBiomeFilter=True, biomeFilter=".*minecraft:plains.*",
+         Checking_Altitude=True, Altitude=64, DisabledWhenDay=True, MoonPhase=1, Difficulty=4),
+    dict(Animal=True, Checking_SkyLight=True, SkyLight=9),
+]
+CONFIGS = {
+    "disabled": [],
+    "block": [dict(Monster=True, Checking_BlockLight=True, BlockLight=0,
+                   UseDimensionFilter=True, InvertedDimensionFilter=True,
+                   dimensionFilter="minecraft:the_nether")],
+    "custom": CUSTOM,
+    "weather": [dict(Monster=True, Checking_Altitude=True, Altitude=0, DisabledWhenRaining=True)],
+    "explicit": [dict(Monster=True, Checking_LightLevel=True, LightLevel=0, UseMobFilter=True,
+                      mobFilter=r"\bminecraft:slime\b", UseDimensionFilter=True,
+                      dimensionFilter=r"\bminecraft:the_(end|nether)\b")],
+}
+
+
+def add_helper(pack, mod_id, template, deps, cap):
+    folder = pack / mod_id
+    folder.mkdir()
+    namespace = mod_id.replace("-", "_")
+    (folder / "package.blood").write_text(
+        'Package {\n    name: "' + namespace + '"\n    caps: []\n    unloaded: ["marrow.blood"]\n'
+        '    deps: [Dep { name: "marrow", caps: [] }]\n}\n')
+    hooks = ".EntitySpawn" if template != "witness" else ".EntitySpawn, .Shutdown"
+    refs = ", ".join('Dep { id: "' + dep + '", req: "^0.1.0" }' for dep in deps)
+    (folder / "marrow.blood").write_text(f'''Mod {{
+    id: "{mod_id}"
+    name: "Test {template}"
+    version: "0.1.0"
+    sdk: "^{RUNTIME}"
+    mc: ["26.4.1"]
+    side: .Server
+    caps: [{cap}]
+    hooks: [{hooks}]
+    deps: [{refs}]
+}}
+''')
+    shutil.copyfile(ROOT / "tests" / f"{template}.blood.txt", folder / "lib.blood")
+
+
+def observers(tmp, case):
+    guard = case == "guard"
+    pack = tmp / "observed"
+    port = pack / "peaceful-surface"
+    shutil.copytree(ROOT / "src", port / "src")
+    for file in ("package.blood", "marrow.blood", "LICENSE"):
+        shutil.copyfile(ROOT / file, port / file)
+    deps = ["peaceful-surface"]
+    if guard:
+        add_helper(pack, "early-guard", "guard", [], ".WorldRead, .WorldWrite")
+        deps.append("early-guard")
+    add_helper(pack, "surface-witness", "witness", deps, ".WorldRead")
+    if case == "sources":
+        add_helper(pack, "source-witness", "sources", deps, ".WorldRead")
+    subprocess.run(["marrow", "check", pack, "--strict-wiring", "--sandbox"], check=True, cwd=tmp)
+    if guard:
+        # Inspect the generated dispatch before relying on the prior veto.
+        output = tmp / "order.blood"
+        subprocess.run(["marrow", "fuse", pack, "-o", tmp / "order.clot", "--sandbox",
+                        "--dispatch", output], cwd=tmp, check=True)
+        dispatch = output.read_text()
+        order = [dispatch.index(mod + ".on_entity_spawn()")
+                 for mod in ("early_guard", "peaceful_surface", "surface_witness")]
+        if order != sorted(order):
+            raise RuntimeError("early guard must precede the port and the witness must follow it")
+    return pack
+
+
+def scenario(case, tmp):
+    steps = []
+    shots = []
+
+    def command(text):
+        steps.append(dict(type="cmd", text="/" + text))
+
+    def wait(ticks):
+        # Chunk generation can exceed the agent's default five seconds.
+        # Set the agent deadline in the body, allowing HTTP time for its reply.
+        steps.append(dict(type="wait", body=dict(ticks=ticks, timeout_ms=30000)))
+
+    def shoot(name):
+        shots.append(name)
+        steps.append(dict(type="screenshot", save=name, non_blank=True))
+
+    def attempt(group="monster", z=-35, count=20):
+        for _ in range(count):
+            command(f"debugmobspawning {group} 55 65 {z}")
+        wait(5)
+
+    command("forceload add -8 -75 96 75")
+    wait(45)
+    command("fill -3 64 -3 3 64 3 glass")
+    command("tp @p 0.5 65 0.5 -90 8")
+    command("fill 16 64 -75 96 64 75 grass_block")
+    command("fill 16 69 -75 96 69 -4 stone")
+    command("time set 18000")
+    command("difficulty hard")
+    command("effect give @p night_vision 300 0 true")
+    wait(30)
+    attempt()
+    if case == "custom":
+        command("time set 6000")
+        wait(15)
+        attempt()
+        attempt("creature", 35)
+        command("time set 42000")
+        wait(15)
+        attempt()
+        command("time set 18000")
+        command("fillbiome 32 60 -60 80 71 -12 minecraft:forest")
+        wait(30)
+        attempt()
+    elif case == "channels":
+        # The roof ends at z=-4. NaturalSpawner scatters placements around
+        # the supplied anchor. Require observations on each side of 11/12.
+        for _ in range(12):
+            attempt(z=-7, count=3)
+            wait(16)
+    elif case == "weather":
+        command("weather rain 6000")
+        wait(130)
+        attempt()
+        command("weather thunder 6000")
+        wait(130)
+        attempt()
+    else:
+        attempt(z=35)
+    shoot("room.png")
+    if case == "sources":
+        command("time set 6000")
+        command("fill -11 64 -11 11 64 11 stone")
+        command("setblock 4 65 -5 minecraft:dispenser[facing=east]")
+        command("item replace block 4 65 -5 container.0 with minecraft:zombie_spawn_egg")
+        command("setblock 4 66 -5 minecraft:redstone_block")
+        command("summon minecraft:skeleton 6 65 5")
+        command('setblock -5 65 0 spawner{Delay:1s,MinSpawnDelay:200s,MaxSpawnDelay:200s,'
+                'SpawnCount:4s,MaxNearbyEntities:6s,RequiredPlayerRange:16s,SpawnRange:3s,'
+                'SpawnData:{entity:{id:"minecraft:creeper"},custom_spawn_rules:{'
+                'block_light_limit:{min_inclusive:0,max_inclusive:15},'
+                'sky_light_limit:{min_inclusive:0,max_inclusive:15}}}}')
+        wait(35)
+        command("execute positioned 0 65 0 if entity @e[type=minecraft:creeper,distance=..12] "
+                "if entity @e[type=minecraft:zombie,distance=..12] "
+                "if entity @e[type=minecraft:skeleton,distance=..12] run say source-controls-alive")
+    if case in ("nether", "block"):
+        command("forceload remove -8 -75 96 75")
+        dim = "execute in minecraft:the_nether run "
+        command(dim + "forceload add -8 -40 96 40")
+        wait(90)
+        command(dim + "fill -3 149 -3 3 149 3 glass")
+        command(dim + "fill 16 149 -40 96 149 40 netherrack")
+        if case == "nether":
+            command(dim + "fill 16 158 -40 96 158 40 glowstone")
+        command(dim + "fillbiome 32 144 -24 80 155 24 minecraft:nether_wastes")
+        command("execute as @p in minecraft:the_nether run tp @s 0.5 150 0.5 -90 5")
+        wait(75)
+        for _ in range(16):
+            command(dim + "debugmobspawning monster 55 150 0")
+        wait(8)
+        if case == "block":
+            # Nether placements can reach the natural spawn hook in positive
+            # block light. Re-run in the same spot with light level exactly 1.
+            command(dim + "fill 16 164 -40 96 164 40 glowstone")
+            wait(40)
+            for _ in range(16):
+                command(dim + "debugmobspawning monster 55 150 0")
+            wait(8)
+        shoot("nether.png")
+    if case in ("natural", "explicit", "guard"):
+        command("fillbiome 32 60 12 80 71 60 minecraft:swamp")
+        wait(20)
+        attempt(z=35, count=60)
+        command("time set 6000")
+        command("fillbiome 32 60 12 80 71 60 minecraft:plains")
+        wait(20)
+        attempt("creature", 35)
+        command("forceload remove -8 -75 96 75")
+        dim = "execute in minecraft:the_end run "
+        command(dim + "forceload add -8 -40 96 40")
+        wait(75)
+        command(dim + "fill -3 139 -3 3 139 3 glass")
+        command(dim + "fill 16 139 -40 96 139 40 end_stone")
+        command("execute as @p in minecraft:the_end run tp @s 0.5 140 0.5 -90 5")
+        wait(80)
+        for _ in range(18):
+            command(dim + "debugmobspawning monster 55 140 0")
+        wait(8)
+        shoot("end.png")
+    data = dict(id="surface_" + case, mc_versions=["26.4.1"], timeout_ms=270000,
+                strict_input=True, strict_logs=True,
+                allow_log_patterns=["Failed to fetch user properties",
+                                    "Failed to fetch Realms feature flags", "MinecraftClientHttpException"],
+                world=dict(name="surface_lab", preset="superflat", mode="creative", cheats=True,
+                           time=18000, weather="clear", difficulty="hard"), steps=steps,
+                assertions=[dict(type="ring_counters", dropped_commands=0),
+                            dict(type="logs_absent", patterns=FAIL)])
+    scenario_file = tmp / f"{case}.json.txt"
+    scenario_file.write_text(json.dumps(data))
+    return scenario_file, shots
+
+
+def verify_log(case, path):
+    """Verify distinct event classes after the port, including positive controls."""
+    log = path.read_text(errors="replace")
+    seen = set()
+    for stage, fields in re.findall(r"\[Marrow/surface-witness INFO\] WITNESS (\w+) (.*)", log):
+        row = dict(token.split("=", 1) for token in fields.split() if "=" in token)
+        if row["cat"] not in ("0", "1"):
+            continue
+        allowed = stage == "finalize" and row["veto"] == "false"
+        denied = stage == "check" and row["veto"] == "true"
+        if case == "custom":
+            if row["cat"] == "1":
+                group, expect = "animal", True
+            elif row["time"] == "6000":
+                group, expect = "day", False
+            elif row["day"] == "1":
+                group, expect = "moon", False
+            elif row["plains"] == "false":
+                group, expect = "forest", False
+            else:
+                group, expect = "plains", True
+        elif case == "block":
+            if row["dim"] == "-1":
+                group = "nether-block" + row["block"]
+                expect = int(row["block"]) > 0
+            else:
+                group, expect = "overworld", False
+        elif case == "channels":
+            sky = int(row["sky"])
+            block = int(row["block"])
+            if row["time"] != "18000" or row["wet"] != "false":
+                raise RuntimeError(f"unexpected clock or weather {row}")
+            group = f"block{block}" if block else f"sky{sky}"
+            expect = sky > 11 or block > 0
+        elif case == "weather":
+            group = "storm" if row["storm"] == "true" else "rain" if row["wet"] == "true" else "dry"
+            expect = group == "dry"
+        elif row["dim"] == "-1":
+            if int(row["block"]) == 0:
+                raise RuntimeError("the Nether control needs positive block light")
+            group, expect = "nether", False
+        elif row["dim"] == "1":
+            group, expect = "end", False
+        elif row["cat"] == "1":
+            group, expect = "animal", case == "guard"
+        elif row["slime"] == "true":
+            group, expect = "slime", False
+        else:
+            if row["block"] != "0" or row["time"] != "18000" or row["sky"] not in ("0", "15"):
+                raise RuntimeError(f"unexpected lighting in test cell {row}")
+            group = "roof" if row["sky"] == "0" else "open"
+            expect = group == "open" and case != "disabled"
+        if expect != denied:
+            raise RuntimeError(f"unexpected {stage} in {group} for {case} {row}")
+        if allowed or denied:
+            seen.add(group)
+    required = {"roof", "open", "slime", "animal", "end"}
+    if case == "custom":
+        required = {"plains", "day", "moon", "forest", "animal"}
+    elif case == "channels":
+        required = {"sky0", "sky11", "sky12"}
+    elif case == "block":
+        required = {"overworld", "nether-block0", "nether-block1"}
+    elif case == "nether":
+        required = {"roof", "open", "nether"}
+    elif case in ("disabled", "sources"):
+        required = {"roof", "open"}
+    elif case == "weather":
+        required = {"dry", "rain", "storm"}
+    missing = required - seen
+    if missing:
+        raise RuntimeError(f"missing explicit vetoes or positive finalizations in {sorted(missing)}")
+    totals = re.findall(r"TOTAL checks=(\d+) vetoes=(\d+) finalizations=(\d+)", log)
+    if len(totals) != 1 or ("suppressed" in log and "surface-witness" in
+                            "".join(x for x in log.splitlines() if "suppressed" in x)):
+        raise RuntimeError("observer totals missing, duplicated or throttled")
+    checks, vetoes, finals = map(int, totals[0])
+    if not (checks > 0 and 0 < finals <= checks and (vetoes == 0) == (case == "disabled")):
+        raise RuntimeError(f"unexpected totals {totals}")
+    print(path.parent.name, sorted(seen), checks, "checks", vetoes, "vetoes", finals, "finalizations")
+
+
+def server(args):
+    args += ["--kind", "server", "--mod", ROOT, "--level-type", "flat", "--level-seed", "334452",
+             "--cmd-delay", "0.8", "--restart"]
+    commands = [
+        "difficulty hard", "forceload add -16 -16 47 47", "time set 18000",
+        "fill -15 75 -12 15 75 15 stone", "tick freeze", "tick step 3", "tick unfreeze",
+        "summon minecraft:zombie 12.5 76 12.5", "summon minecraft:cow -13.5 76 -8.5",
+        "summon minecraft:slime 14.5 76 12.5",
+        "execute if entity @e[type=minecraft:zombie] if entity @e[type=minecraft:cow] "
+        "if entity @e[type=minecraft:slime] run say surface-command-controls-alive",
+    ]
+    for line in commands:
+        args += ["--server-cmd", line]
+    for pattern in ("Peaceful Surface ready (default, rules=1)", "surface-command-controls-alive",
+                    "Summoned new Zombie", "Summoned new Cow", "Summoned new Slime"):
+        args += ["--expect-log", pattern]
+    args += ["--restart-cmd", "say surface-restart-ok", "--restart-expect-log", "surface-restart-ok",
+             "--restart-expect-log", "Peaceful Surface ready (default, rules=1)"]
+    for pattern in FAIL + ["quarantined"]:
+        args += ["--forbid-log", pattern, "--restart-forbid-log", pattern]
+
+
+def client(args, case, tmp):
+    pack = observers(tmp, case)
+    file, shots = scenario(case, tmp)
+    args += ["--kind", "client", "--mod", pack, "--scenario", file,
+             "--jvm-arg=-DMC_DEBUG_ENABLED=true", "--jvm-arg=-DMC_DEBUG_DEV_COMMANDS=true"]
+    mode = "default, rules=1"
+    if case in CONFIGS:
+        cfg = tmp / "test.bcfg"
+        cfg.write_text("rules = " + json.dumps(CONFIGS[case], separators=(",", ":")) + "\n")
+        args += ["--mod-config", str(cfg) + "=peaceful-surface.bcfg"]
+        mode = f"custom, rules={len(CONFIGS[case])}"
+    args += ["--expect-log", f"Peaceful Surface ready ({mode})", "--expect-log", "TOTAL checks="]
+    if case == "sources":
+        for text in ("SOURCE creeper veto=false reason=2", "SOURCE skeleton veto=false reason=13",
+                     "SOURCE zombie veto=false reason=14", "source-controls-alive"):
+            args += ["--expect-log", text]
+        for mob in ("skeleton", "creeper", "zombie"):
+            args += ["--forbid-log", "SOURCE " + mob + " veto=true"]
+    for name in shots:
+        args += ["--expect-shot", name]
+    for text in FAIL:
+        args += ["--forbid-log", text]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("case", choices=["server", "fuzz", "natural", "guard", "nether", "channels", "sources", *CONFIGS])
+    parser.add_argument("--hosts", required=True, help="comma-separated IDs of authorized hosts")
+    parser.add_argument("--out", required=True, type=Path, help="new artifact directory outside this project")
+    options = parser.parse_args()
+    out = options.out.resolve()
+    if out == ROOT or ROOT in out.parents or out.exists():
+        parser.error("--out must be a new directory outside the project")
+    out.mkdir(parents=True)
+    args = ["marrow-fleet", "run", "--marrow-runtime", RUNTIME, "--hosts", options.hosts,
+            "--schedule", "queue", "--max-concurrency", "1", "--timeout", "720", "--out-dir", out]
+    with TemporaryDirectory(prefix="surface-fleet-") as work:
+        tmp = Path(work)
+        if options.case == "server":
+            server(args)
+        elif options.case == "fuzz":
+            args += ["--kind", "fuzz", "--mod", ROOT, "--fuzz-runs", "40", "--fuzz-steps", "40",
+                     "--seed", "6027513", "--fuzz-fault-rate", "0.1"]
+        else:
+            client(args, options.case, tmp)
+        subprocess.run(args, cwd=tmp, check=True)
+    if options.case not in ("server", "fuzz"):
+        logs = list(out.glob("*/*/*/latest.log"))
+        if len(logs) != len(options.hosts.split(",")):
+            raise RuntimeError(f"unexpected number of client log files {logs}")
+        for path in logs:
+            verify_log(options.case, path)
+
+
+if __name__ == "__main__":
+    main()

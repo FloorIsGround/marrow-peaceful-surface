@@ -1,0 +1,77 @@
+namespace peaceful_surface
+
+test "time boundaries and phase numbering" {
+    assert conditions(12541i64, 0.0f32, 0.0f32, 2u8, 0i32).day
+    assert !conditions(12542i64, 0.0f32, 0.0f32, 2u8, 0i32).day
+    assert !conditions(23459i64, 0.0f32, 0.0f32, 2u8, 0i32).day
+    assert conditions(23460i64, 0.0f32, 0.0f32, 2u8, 0i32).day
+    for n in 0i64..17i64 {
+        let env = conditions(n * 24000i64 + 6000i64, 0.0f32, 0.0f32, 2u8, 0i32)
+        assert env.moon == (n % 8i64).to_u8() + 1u8 && env.difficulty == 3u8
+    }
+}
+
+test "midnight light and thunder are distinct from raw skylight" {
+    let night = conditions(18000i64, 0.0f32, 0.0f32, 0u8, 0i32)
+    assert sample(night, 99i32, 0u8, 11u8).light == 0i32
+    assert sample(night, 99i32, 0u8, 12u8).light == 1i32
+    assert sample(night, 99i32, 5u8, 15u8).light == 5i32
+    assert sample(night, 99i32, 5u8, 15u8).sky == 4i32
+    let rain = conditions(6000i64, 1.0f32, 0.0f32, 3u8, 0i32)
+    let storm = conditions(6000i64, 1.0f32, 1.0f32, 3u8, 0i32)
+    assert rain.day && rain.rain && !rain.thunder && rain.shade == 3i32
+    assert !storm.day && storm.rain && storm.thunder && storm.shade == 10i32
+    assert !conditions(6000i64, 0.2f32, 0.0f32, 1u8, 0i32).rain
+    assert conditions(6000i64, 0.21f32, 0.0f32, 1u8, 0i32).rain
+    assert !conditions(6000i64, 1.0f32, 0.9f32, 1u8, 0i32).thunder
+    assert conditions(6000i64, 1.0f32, 0.91f32, 1u8, 0i32).thunder
+    for d in [-1i32, 1i32] {
+        let other = conditions(6000i64, 1.0f32, 1.0f32, 0u8, d)
+        assert !other.day && !other.rain && !other.thunder
+        assert sample(other, 120i32, 3u8, 15u8).light == 3i32
+        assert sample(other, 120i32, 3u8, 15u8).sky == 0i32
+    }
+}
+
+priv fn day_sweep(rain: f32, thunder: f32, start: i32, changes: [i64]) {
+    let next = 0u64
+    let shade = start
+    for tick in 0i64..24000i64 {
+        if next < changes.len() && tick == changes[next] {
+            shade += if tick < 6000i64 || tick > 18000i64 { -1i32 } else { 1i32 }
+            next += 1u64
+        }
+        let env = conditions(tick, rain, thunder, 2u8, 0i32)
+        assert env.day == (shade < 4i32)
+        let measured = if thunder > 0.9f32 { 10i32 } else { shade }
+        assert env.shade == measured
+    }
+    assert next == changes.len() && shade == start
+}
+
+test "all ticks at six weather intensities follow the reference transitions" {
+    day_sweep(0.0f32, 0.0f32, 0i32, [
+        12041, 12210, 12377, 12542, 12705, 12867, 13027, 13188, 13348, 13509, 13670,
+        22331, 22492, 22653, 22813, 22974, 23135, 23297, 23460, 23624, 23791, 23961,
+    ])
+    day_sweep(1.0f32, 0.0f32, 3i32, [
+        12010, 12256, 12497, 12734, 12969, 13203, 13436, 13670, 22331, 22566, 22799,
+        23032, 23267, 23505, 23746, 23992,
+    ])
+    day_sweep(1.0f32, 1.0f32, 6i32, [
+        60, 11941, 12300, 12648, 12990, 13330, 13670, 22331, 22672, 23011, 23353,
+        23701,
+    ])
+    day_sweep(0.5f32, 0.0f32, 2i32, [
+        75, 11926, 12129, 12328, 12523, 12717, 12908, 13099, 13289, 13479, 13670,
+        22331, 22522, 22713, 22902, 23093, 23284, 23478, 23674, 23873,
+    ])
+    day_sweep(0.5f32, 0.25f32, 3i32, [
+        9, 11992, 12210, 12424, 12635, 12843, 13050, 13257, 13463, 13670, 22331,
+        22538, 22745, 22951, 23158, 23366, 23577, 23791,
+    ])
+    day_sweep(0.9f32, 0.81f32, 5i32, [
+        12157, 12467, 12772, 13072, 13370, 13670, 22331, 22631, 22930, 23230, 23534,
+        23844,
+    ])
+}

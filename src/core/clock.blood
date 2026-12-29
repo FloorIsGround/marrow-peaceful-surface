@@ -1,0 +1,76 @@
+namespace peaceful_surface
+
+// A WorldInfo snapshot plus raw block and sky channels is enough to calculate
+// the old version's local light. The measured contract is in docs/behavior.md.
+@derive(Copy)
+pub struct Conditions {
+    pub day: bool
+    pub rain: bool
+    pub thunder: bool
+    pub moon: u8
+    pub difficulty: u8
+    pub shade: i32
+}
+
+priv fn time_of_day(ticks: i64) -> i64 {
+    let t = ticks % 24000i64
+    if t < 0i64 { t + 24000i64 } else { t }
+}
+
+// Model the apparent solar orbit on a 65,536-step circle. Exact day and
+// night plateaus skip the two cosine evaluations on most spawn attempts.
+priv fn sunlight(t: i64) -> f64 {
+    if t >= 1000i64 && t <= 11000i64 { return 1.0f64 }
+    if t >= 13670i64 && t <= 22330i64 { return 0.0f64 }
+    let phase = ((t + 18000i64) % 24000i64).to_f64() / 24000.0f64
+    let half_turn = 3.141592653589793f64
+    let arc = (2.0f64 * phase + 0.5f64 - 0.5f64 * std.f64.cos(phase * half_turn)) / 3.0f64
+    let radians = arc.to_f32() * 6.2831855f32
+    let index = (radians * 10430.378f32 + 16384.0f32).to_i32() - 16384i32
+    let n = 0.5f64 + 2.0f64 * std.f64.cos(index.to_f64() * (half_turn / 32768.0f64))
+    std.num.clamp(n, 0.0f64, 1.0f64)
+}
+
+pub fn conditions(ticks: i64, rain: f32, thunder: f32, difficulty: u8, dimension: i32) -> Conditions {
+    let cycle = time_of_day(ticks)
+    let fixed = dimension == -1i32 || dimension == 1i32
+    let wet = !fixed && rain > 0.2f32
+    let storm = !fixed && thunder > 0.9f32
+    let shade = if fixed {
+        // Neither fixed dimension contributed skylight in 1.21.1. The
+        // 26.4.1 End can report sky 15, even without a default clock.
+        15i32
+    } else {
+        let transmittance = (1.0f64 - rain.to_f64() * 0.3125f64) * (1.0f64 - thunder.to_f64() * 0.3125f64)
+        (11.0f64 * (1.0f64 - sunlight(cycle) * transmittance)).to_i32()
+    }
+    let phase = (ticks / 24000i64 % 8i64 + 8i64) % 8i64
+    Conditions {
+        day: !fixed && shade < 4i32
+        rain: wet
+        thunder: storm
+        moon: phase.to_u8() + 1u8
+        difficulty: difficulty + 1u8
+        shade: if storm { 10i32 } else { shade }
+    }
+}
+
+@derive(Copy)
+pub struct Sample {
+    pub y: i32
+    pub block: i32
+    pub sky: i32
+    pub light: i32
+    pub env: Conditions
+}
+
+pub fn sample(env: Conditions, y: i32, block: u8, sky: u8) -> Sample {
+    let adjusted = std.num.max(0i32, sky.to_i32() - env.shade)
+    Sample {
+        y
+        block: block.to_i32()
+        sky: adjusted
+        light: std.num.max(block.to_i32(), adjusted)
+        env
+    }
+}

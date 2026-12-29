@@ -1,0 +1,11 @@
+/.blood/
+/.blood-db/
+/build/
+/dist/
+/target/
+/marrow.lock
+/generated_dispatch.blood
+*.clot
+*.bmod
+*.marrow
+__pycache__/

@@ -1,0 +1,141 @@
+namespace peaceful_surface
+
+// A bit always refers to the same rule in the JSON array. Intersecting the
+// masks is equivalent to applying every filter of each rule independently.
+priv const DAY: u8 = 1u8
+priv const NIGHT: u8 = 2u8
+priv const SUN: u8 = 4u8
+priv const RAIN: u8 = 8u8
+priv const THUNDER: u8 = 16u8
+
+@derive(Copy)
+priv struct Limit {
+    enabled: bool = false
+    inverted: bool = false
+    threshold: i32 = 0i32
+}
+
+priv fn exceeds(limit: Limit, value: i32) -> bool {
+    limit.enabled && ((value > limit.threshold) != limit.inverted)
+}
+
+@derive(Copy)
+priv struct Check {
+    light: Limit = Limit {}
+    altitude: Limit = Limit {}
+    block: Limit = Limit {}
+    sky: Limit = Limit {}
+    require: u8 = 0u8
+    disable: u8 = 0u8
+    difficulty: u8 = 0u8
+    moon: u8 = 0u8
+}
+
+priv fn weather_bits(env: Conditions) -> u8 {
+    let bits = if env.day { DAY } else { NIGHT }
+    if !env.rain && !env.thunder { bits |= SUN }
+    if env.rain { bits |= RAIN }
+    if env.thunder { bits |= THUNDER }
+    bits
+}
+
+priv fn veto(rule: Check, s: Sample, bits: u8) -> bool {
+    if (rule.disable & bits) != 0u8 { return false }
+    if rule.moon != 0u8 && rule.moon != s.env.moon { return false }
+    if rule.difficulty != 0u8 && rule.difficulty != s.env.difficulty { return false }
+    (rule.require & bits) != rule.require || exceeds(rule.light, s.light) ||
+        exceeds(rule.altitude, s.y) || exceeds(rule.block, s.block) || exceeds(rule.sky, s.sky)
+}
+
+priv struct NameFilter {
+    bit: u64
+    inverted: bool
+    pattern: IdPattern
+}
+
+pub struct Selectors {
+    pub ungated: u64 = 0u64
+    priv filters: Vec<NameFilter>
+}
+
+priv fn selectors() -> Selectors {
+    Selectors { filters: Vec.new<NameFilter>() }
+}
+
+pub fn uses_names(set: Selectors) -> bool { !set.filters.is_empty() }
+
+pub fn name_mask(set: Selectors, name: str) -> u64 {
+    let allowed = set.ungated
+    for f in set.filters {
+        if matches_id(f.pattern, name) == f.inverted { allowed |= f.bit }
+    }
+    allowed
+}
+
+/// v1a matches the biome holder's display string. Preserve its stable shape
+/// and substitute 0 for the per-process object identity at the end.
+pub fn biome_mask(set: Selectors, id: str) -> u64 {
+    if !uses_names(set) { return set.ungated }
+    name_mask(set, "Reference{ResourceKey[minecraft:worldgen/biome / $id]=net.minecraft.world.level.biome.Biome@0}")
+}
+
+pub struct Book {
+    pub classes: [u64; 8] = [0u64; 8]
+    pub mobs: Selectors
+    pub dimensions: Selectors
+    pub biomes: Selectors
+    pub light_mask: u64 = 0u64
+    pub clock_mask: u64 = 0u64
+    pub moon_mask: u64 = 0u64
+    priv checks: Vec<Check>
+    pub standard: bool = false
+}
+
+priv fn empty_book() -> Book {
+    Book {
+        mobs: selectors()
+        dimensions: selectors()
+        biomes: selectors()
+        checks: Vec.new<Check>()
+    }
+}
+
+pub fn rule_count(book: Book) -> u64 { book.checks.len() }
+
+/// Built in so an ordinary fresh install never needs a registry scan.
+pub fn standard_book() -> Book {
+    let b = empty_book()
+    b.standard = true
+    b.classes[0u64] = 1u64
+    b.dimensions.ungated = 1u64
+    b.mobs.ungated = 1u64
+    b.biomes.ungated = 1u64
+    b.light_mask = 1u64
+    b.clock_mask = 1u64
+    b.checks.push(Check { light: Limit { enabled: true } })
+    b
+}
+
+pub fn initial_mask(book: Book, category: u8, entity: u64, dim: i32) -> u64 {
+    if category > 7u8 { return 0u64 }
+    let active = book.classes[category.to_u64()]
+    if active == 0u64 { return 0u64 }
+    if book.standard && (dim == -1i32 || dim == 1i32 || entity == std.hash.xxh64("minecraft:slime", 0u64)) {
+        return 0u64
+    }
+    active
+}
+
+/// Return the first one-based rule number that vetoes, or zero to leave
+/// Minecraft and other mods' decisions untouched.
+pub fn denial(book: Book, active: u64, s: Sample) -> u64 {
+    let bits = weather_bits(s.env)
+    let mask = active
+    let i = 0u64
+    while mask != 0u64 && i < book.checks.len() {
+        if (mask & 1u64) != 0u64 && veto(book.checks[i], s, bits) { return i + 1u64 }
+        mask = mask >> 1u64
+        i += 1u64
+    }
+    0u64
+}

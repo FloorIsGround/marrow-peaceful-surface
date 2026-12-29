@@ -1,0 +1,14 @@
+namespace source_witness
+
+// Only the three controlled non-natural sources next to the test platform.
+pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead } {
+    let .Some(ev) = marrow.WorldRead.entity_spawn_event() else { return }
+    if ev.reason == marrow.SPAWN_REASON_NATURAL || (ev.flags & marrow.SPAWN_FLAG_CHUNK_GEN) != 0u8 { return }
+    if ev.dim != 0i32 || ev.x < -12.0f64 || ev.x > 12.0f64 || ev.y < 60.0f64 || ev.y > 72.0f64 { return }
+    let mob = if ev.entity_type_hash == marrow.channel_hash("minecraft:zombie") { "zombie" }
+        else if ev.entity_type_hash == marrow.channel_hash("minecraft:skeleton") { "skeleton" }
+        else if ev.entity_type_hash == marrow.channel_hash("minecraft:creeper") { "creeper" }
+        else { return }
+    let veto = (ev.flags & marrow.SPAWN_FLAG_CANCELLED) != 0u8
+    marrow.Core.log(.Info, "SOURCE $mob veto=$veto reason=${ev.reason} kind=${ev.kind}")
+}
