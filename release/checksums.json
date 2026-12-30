@@ -1,0 +1,17 @@
+{
+  "layers": [
+    {
+      "kind": "code",
+      "file": "peaceful-surface-0.1.0.marrow",
+      "blake3": "e1435350026b8a4c5c78f39a108fb6275b05932f5570441bac5e91a0b558a2e8",
+      "size": 20456,
+      "entries": 14,
+      "sha256": "7f0c34eef890cdba8e3182386daf774bdab66d659cff891419659fc33417cf19"
+    }
+  ],
+  "gameplay_sha256": {
+    "meadow": "9fe620556b92a66f8a8cc367e463fa1c948874a3840dd377bc23808b31f4b3d6",
+    "control": "e19e886e59da021dd3afe064c1a29e7daa4f97764a9d3d921f620f8b41ec71f3",
+    "room": "b836aaa6c9358cbae3e4d7e6da73fd228cab34f70369c33562e25d8db451d310"
+  }
+}

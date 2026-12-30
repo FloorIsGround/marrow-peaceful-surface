@@ -1,0 +1,43 @@
+{
+  "repository": "FloorIsGround/marrow-peaceful-surface",
+  "module": ".",
+  "name": "PeacefulSurface",
+  "id": "peaceful-surface",
+  "version": "0.1.0",
+  "side": "server",
+  "install": "Server or single-player host",
+  "sdk": "^0.3.25",
+  "caps": [
+    "WorldRead",
+    "WorldWrite"
+  ],
+  "license": "MIT",
+  "definitions": {},
+  "upstream": "https://www.curseforge.com/minecraft/mc-mods/peacefulsurface/files/6027513",
+  "proof": "https://github.com/zlainsama/PeacefulSurface/blob/ea479f5c4f38f0a7bb83afe8b2fe7615ac9e85d0/LICENSE.txt",
+  "upstream_license": "MIT",
+  "source_commit": "3bc5c17d691db723d0b96d16992cf75dc24f476f",
+  "shots": [
+    {
+      "id": "meadow",
+      "title": "With default rules, no monsters appear in the test field at midnight. Night vision makes the scene visible.",
+      "before": "control"
+    },
+    {
+      "id": "control",
+      "title": "With the filter disabled, natural spawn trials populate the same open field."
+    },
+    {
+      "id": "room",
+      "title": "With default rules, monsters can still appear in the dark room below the field."
+    }
+  ],
+  "client_checks": 179,
+  "reference": "PeacefulSurface v1a",
+  "authors": "zlainsama",
+  "summary": "Keep open fields quiet at night while monsters can still spawn in dark caves.",
+  "use": "Leave the server settings at their defaults to require zero effective light for natural monster spawns. Place a roof over a sufficiently deep room to see the difference.",
+  "limit": "Slimes, the Nether and the End are exempt. Existing mobs, spawners, commands and eggs keep working. Screenshots use night vision and repeated natural spawn trials at midnight in separate test worlds.",
+  "credit": "The mod includes the original MIT notice. The mobs and blocks are supplied by Minecraft.",
+  "check": "Two client runs confirmed an empty field under the default rules, monsters in the control field with rules disabled, and a populated dark room in both worlds."
+}

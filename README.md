@@ -6,6 +6,26 @@ Out of the box, monsters need **zero effective light** to spawn naturally. An op
 
 The mod can veto a spawn. It never forces one, removes existing mobs or reverses another mod’s veto. It has no tick loop, custom UI, assets or network messages.
 
+<!-- release-gallery -->
+![With default rules, no monsters appear in the test field at midnight. Night vision makes the scene visible.](docs/media/meadow.png)
+
+[Download 0.1.0](https://github.com/FloorIsGround/marrow-peaceful-surface/releases/tag/v0.1.0) · Server or single-player host · [Release checks](release/README.md)
+
+<details>
+<summary>More gameplay screenshots</summary>
+
+![With the filter disabled, natural spawn trials populate the same open field.](docs/media/control.png)
+
+With the filter disabled, natural spawn trials populate the same open field.
+
+![With default rules, monsters can still appear in the dark room below the field.](docs/media/room.png)
+
+With default rules, monsters can still appear in the dark room below the field.
+
+</details>
+
+<!-- /release-gallery -->
+
 ## Build and install
 
 Use [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and the matching [Marrow 0.3.25 runtime and SDK](https://github.com/MarrowMC/marrow/releases/tag/v0.3.25). Put those binaries on `PATH`, set `MARROW_SDK` to the runtime’s SDK directory, and configure `BLOOD_CC` for your Blood toolchain if needed. Run from the repository root.
